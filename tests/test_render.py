@@ -36,8 +36,12 @@ class TestWrapText:
 
     def test_unbroken_cjk_text_is_split_by_character_without_losing_any(self, draw, font):
         text = "我可以慢慢地吸一口气然后数到三再回答我的朋友" * 2
-        lines = render.wrap_text(draw, text, font, 300)
-        assert len(lines) > 1 and "".join(lines) == text
+        # 宽度取文本实测宽度的 1/3:没有中文字体的机器(如 GitHub 的 Ubuntu 镜像)上,
+        # 回退字体量出的宽度小得多,固定像素宽度会让这段文字根本不需要换行。
+        width = draw.textlength(text, font=font) / 3
+        lines = render.wrap_text(draw, text, font, width)
+        assert len(lines) >= 3 and "".join(lines) == text
+        assert all(draw.textlength(line, font=font) <= width for line in lines)
 
     def test_explicit_newlines_are_kept(self, draw, font):
         assert render.wrap_text(draw, "第一行\n第二行", font, 1000) == ["第一行", "第二行"]
