@@ -13,6 +13,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .errors import MediaError
+
 FPS = 25
 AUDIO_RATE = 24000          # edge-tts 输出约 24kHz 单声道
 SCENE_GAP = 0.6             # 中英之间的停顿(秒)
@@ -30,17 +32,27 @@ def ffmpeg_exe() -> str:
     try:
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception as e:  # pragma: no cover
-        raise RuntimeError(
-            "未找到 ffmpeg。请安装系统 ffmpeg,或 `pip install imageio-ffmpeg`。"
+    except Exception as e:
+        raise MediaError(
+            "未找到 ffmpeg。",
+            hint="安装系统 ffmpeg,或运行 pip install imageio-ffmpeg(自带静态二进制)。",
         ) from e
 
 
 def _run(cmd: list[str]) -> None:
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError as e:   # 二进制不存在 / 无执行权限 / 路径过长等
+        raise MediaError(
+            f"无法启动 ffmpeg({cmd[0]}):{e}",
+            hint="确认 ffmpeg 可执行;或卸载损坏的系统 ffmpeg,改用 imageio-ffmpeg 自带的。",
+        ) from e
     if proc.returncode != 0:
         tail = (proc.stderr or "")[-1500:]
-        raise RuntimeError(f"ffmpeg 失败(exit {proc.returncode}):\n{tail}")
+        raise MediaError(
+            f"ffmpeg 失败(exit {proc.returncode}):\n{tail}",
+            hint="加 --keep-temp 重跑可保留 _work/ 里的中间音频与片段,便于定位是哪一屏出错。",
+        )
 
 
 def make_scene_audio(zh_mp3: Path, en_mp3: Path | None, out_audio: Path,

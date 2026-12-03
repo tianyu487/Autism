@@ -1,0 +1,28 @@
+# 仅工具配置(本项目以 `python -m autismcare` 运行,不打包发布)。
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: 端到端测试,会真实调用 ffmpeg(不联网)。用 -m 'not integration' 跳过。",
+]
+
+[tool.coverage.run]
+source = ["autismcare"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+exclude_also = [
+    "if __name__ == .__main__.:",
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+
+[tool.ruff.lint]
+# 只查"真 bug"类规则(语法错误、未定义名、未使用的导入 / 变量),不强制改动既有代码风格。
+select = ["E9", "F"]

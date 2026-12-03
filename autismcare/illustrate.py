@@ -27,6 +27,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from .errors import env_int
+
 # 统一的感官友好绘本风格(柔和、扁平、低刺激)——注入每个提示词。
 # 眼睛执行标准(2026‑07‑15):全局强调"清晰黑色瞳孔 + 眼白、正常人物外貌",
 # 与 cast.EYES(逐角色)双保险,避免 Flux 画出无神/异常/无眼白的眼睛。
@@ -38,7 +40,7 @@ STYLE = ("children's picture book illustration, soft flat vector art, "
          "sensory-friendly, wholesome, high quality, no text, no words, no letters")
 
 # 固定 seed → 全片风格更一致(不同页仍是不同画面)。
-SEED = int(os.environ.get("AUTISMCARE_IMAGE_SEED", "4242"))
+SEED = env_int("AUTISMCARE_IMAGE_SEED", 4242)   # 非法取值退回 4242,不在导入期崩溃
 
 # 引号里的对白会被 Flux "照着写"进画面(变成背景乱码文字);对白引导词同理。
 # 生成前删掉所有引号/撇号字符 + 对白动词 + 问句,只留纯视觉场景,从根源消字。
@@ -96,7 +98,7 @@ def illustration(prompt_en: str, out_path: Path, seed: int | None = None,
     seed = SEED if seed is None else seed
     # 抗抖动:图像服务偶发超时/抖动会导致回退到“图标页”(与绘本画风不一致)。
     # 多次重试 + 退避,尽量让每页都拿到真正的插画;次数可用环境变量覆盖。
-    attempts = int(os.environ.get("AUTISMCARE_IMAGE_RETRIES", "8"))
+    attempts = env_int("AUTISMCARE_IMAGE_RETRIES", 8, minimum=1)
     last: Exception | None = None
     for attempt in range(attempts):
         try:

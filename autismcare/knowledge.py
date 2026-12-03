@@ -98,6 +98,15 @@ def find_skill_area(area_id: str) -> tuple[str | None, dict | None]:
     return None, None
 
 
+def domains_with_skill_area(area_id: str) -> list[str]:
+    """列出含有该 area_id 的所有技能领域。
+
+    技能区 id 只在领域内唯一(如 self_monitoring 同时存在于认知灵活性与情绪调节),
+    因此仅凭 area_id 可能有歧义;调用方据此要求用户用 --domain 指明。
+    """
+    return [d for d in list_skill_domains() if get_skill_area(d, area_id) is not None]
+
+
 def generator_ready_methods() -> dict:
     """返回方法总表里 generator_ready 的方法 {id: 条目}。"""
     reg = load_registry()

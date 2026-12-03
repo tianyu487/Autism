@@ -15,7 +15,7 @@ autismcare 内容模型 v1(扁平 module.json) <-> v2(内容契约)转换器。
   python convert_module.py batch     <dir-with-module.json>           # 批量升级为 *.v2.json
 """
 from __future__ import annotations
-import json, sys, copy
+import json, sys
 from pathlib import Path
 
 SCHEMA_VERSION = 2
@@ -110,7 +110,6 @@ def upgrade(m: dict, *, slug: str | None = None) -> dict:
 def to_legacy(v2: dict) -> dict:
     """精确复原当前扁平 module.json(丢弃 v2 专属的 id/tracks/yue/goto/schema_version)。"""
     present = v2.get("_present", {})
-    always = lambda key: True
 
     m: dict = {
         "title_zh": v2["title"]["zh"], "title_en": v2["title"]["en"],

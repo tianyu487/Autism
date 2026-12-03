@@ -9,11 +9,14 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import sys
 from pathlib import Path
 
 import yaml
+from pydantic import ValidationError
 
 try:
     from dotenv import load_dotenv
@@ -21,6 +24,7 @@ try:
 except Exception:
     pass
 
+from .errors import AutismCareError, ConfigError
 from .models import StorySpec, TrainingSpec
 from .pipeline import (
     load_script_json, load_training_json, run_game_pipeline, run_pipeline,
@@ -28,12 +32,74 @@ from .pipeline import (
 )
 
 
+# ---------------------------------------------------------------------------
+# 输入加载:把"文件不存在 / 格式错误 / 字段不合规"统一转成 ConfigError
+# ---------------------------------------------------------------------------
+def _format_validation(e: ValidationError, limit: int = 8) -> str:
+    """把 pydantic 的校验错误压成"字段路径: 问题"的几行。"""
+    lines = [f"  - {'.'.join(str(p) for p in err['loc']) or '(根)'}: {err['msg']}"
+             for err in e.errors()[:limit]]
+    more = e.error_count() - limit
+    if more > 0:
+        lines.append(f"  …另有 {more} 处")
+    return "\n".join(lines)
+
+
+def _read_yaml_config(path: str) -> dict:
+    """读取输入 YAML;任何问题都转成带路径的 ConfigError。"""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
+    except FileNotFoundError as e:
+        raise ConfigError(f"找不到配置文件:{path}",
+                          hint="检查 --config 路径;示例见 config/example_story.yaml。") from e
+    except OSError as e:
+        raise ConfigError(f"无法读取配置文件 {path}:{e}") from e
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"配置文件 {path} 不是 UTF-8 编码。",
+                          hint="请另存为 UTF-8 后重试。") from e
+    except yaml.YAMLError as e:
+        raise ConfigError(f"配置文件 {path} 不是合法 YAML:{e}",
+                          hint="检查缩进与冒号后的空格。") from e
+    if not isinstance(data, dict):
+        raise ConfigError(f"配置文件 {path} 的顶层应为键值映射,实际是 {type(data).__name__}。")
+    return data
+
+
+def _build_spec(cls, data: dict, source: str):
+    """用输入数据构造规格模型;字段不合规时指出是哪个字段。"""
+    try:
+        return cls(**data)
+    except ValidationError as e:
+        raise ConfigError(f"{source}的字段不合规:\n{_format_validation(e)}") from e
+
+
+def _load_content(loader, path: str, what: str):
+    """载入 --script 指定的脚本 / 模块 JSON;任何问题都转成带路径的 ConfigError。"""
+    try:
+        return loader(path)
+    except FileNotFoundError as e:
+        raise ConfigError(f"找不到{what}文件:{path}", hint="检查 --script 路径。") from e
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{what}文件 {path} 不是 UTF-8 编码。",
+                          hint="请另存为 UTF-8 后重试。") from e
+    except json.JSONDecodeError as e:
+        raise ConfigError(
+            f"{what}文件 {path} 不是合法 JSON(第 {e.lineno} 行第 {e.colno} 列:{e.msg})。",
+            hint="常见原因:多了尾随逗号、用了中文引号、漏了括号。") from e
+    except ValidationError as e:
+        raise ConfigError(
+            f"{what}文件 {path} 的结构不合规:\n{_format_validation(e)}",
+            hint="字段定义见 autismcare/models.py。") from e
+    except OSError as e:
+        raise ConfigError(f"无法读取{what}文件 {path}:{e}") from e
+
+
 def _load_spec_optional(args) -> StorySpec | None:
     """尽力构造 StorySpec;缺少 situation 时返回 None(留给 --script / --no-ai 模式)。"""
     data: dict = {}
     if args.config:
-        with open(args.config, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+        data = _read_yaml_config(args.config)
     if args.situation:
         data["situation"] = args.situation
     if args.name:
@@ -46,11 +112,10 @@ def _load_spec_optional(args) -> StorySpec | None:
         data["project_slug"] = args.slug
     if not data.get("situation"):
         return None
-    return StorySpec(**data)
+    return _build_spec(StorySpec, data, "社交故事输入")
 
 
 def cmd_generate(args) -> int:
-    import os
     if args.tts:
         os.environ["AUTISMCARE_TTS"] = args.tts
     if args.zh_voice:
@@ -59,11 +124,11 @@ def cmd_generate(args) -> int:
         os.environ["AUTISMCARE_AZURE_STYLE"] = args.zh_style
 
     spec = _load_spec_optional(args)
-    script = load_script_json(args.script) if args.script else None
+    script = _load_content(load_script_json, args.script, "脚本") if args.script else None
 
     if script is None and not args.no_ai and spec is None:
-        raise SystemExit(
-            "错误:请提供以下之一 —— situation(--config/--situation)、"
+        raise ConfigError(
+            "缺少输入:请提供以下之一 —— situation(--config/--situation)、"
             "--script <script.json>、或 --no-ai。"
         )
 
@@ -88,7 +153,6 @@ def cmd_generate(args) -> int:
 
 
 def _apply_tts_env(args) -> None:
-    import os
     if getattr(args, "tts", None):
         os.environ["AUTISMCARE_TTS"] = args.tts
     if getattr(args, "zh_voice", None):
@@ -112,8 +176,7 @@ def _load_training_spec_optional(args) -> TrainingSpec | None:
     """尽力构造 TrainingSpec;缺少 skill_target 时返回 None(留给 --script / --no-ai)。"""
     data: dict = {}
     if args.config:
-        with open(args.config, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+        data = _read_yaml_config(args.config)
     if args.skill:
         data["skill_target"] = args.skill
     if getattr(args, "method", None):
@@ -134,7 +197,7 @@ def _load_training_spec_optional(args) -> TrainingSpec | None:
         data["project_slug"] = args.slug
     if not (data.get("skill_target") or data.get("skill_area")):
         return None
-    return TrainingSpec(**data)
+    return _build_spec(TrainingSpec, data, "训练模块输入")
 
 
 def cmd_train(args) -> int:
@@ -146,11 +209,11 @@ def cmd_train(args) -> int:
     _apply_tts_env(args)
 
     spec = _load_training_spec_optional(args)
-    module = load_training_json(args.script) if args.script else None
+    module = _load_content(load_training_json, args.script, "训练模块") if args.script else None
 
     if module is None and not args.no_ai and spec is None:
-        raise SystemExit(
-            "错误:请提供以下之一 —— 训练技能(--config/--skill)、"
+        raise ConfigError(
+            "缺少输入:请提供以下之一 —— 训练技能(--config/--skill)、"
             "--script <module.json>、或 --no-ai。"
         )
 
@@ -189,11 +252,11 @@ def cmd_game(args) -> int:
         return 0
 
     spec = _load_training_spec_optional(args)
-    module = load_training_json(args.script) if args.script else None
+    module = _load_content(load_training_json, args.script, "训练模块") if args.script else None
 
     if module is None and not args.no_ai and spec is None:
-        raise SystemExit(
-            "错误:请提供以下之一 —— 训练技能(--config/--skill 或 --skill-area)、"
+        raise ConfigError(
+            "缺少输入:请提供以下之一 —— 训练技能(--config/--skill 或 --skill-area)、"
             "--script <module.json>、或 --no-ai。"
         )
 
@@ -301,10 +364,30 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def run_guarded(func, *args) -> int:
+    """执行一个命令函数,把可预期的失败变成"一句原因 + 一句建议 + 退出码"。
+
+    退出码:0 成功;1 运行期失败(外部服务 / ffmpeg);2 输入或配置有误;130 用户中断。
+    设置 AUTISMCARE_DEBUG=1 时原样抛出,便于看完整 traceback。
+    """
+    try:
+        return func(*args)
+    except AutismCareError as e:
+        if os.environ.get("AUTISMCARE_DEBUG"):
+            raise
+        print(f"\n错误:{e}", file=sys.stderr)
+        if e.hint:
+            print(f"建议:{e.hint}", file=sys.stderr)
+        return e.exit_code
+    except KeyboardInterrupt:
+        print("\n已中断。已生成的中间产物保留在输出目录里,重跑会复用缓存的插画。", file=sys.stderr)
+        return 130
+
+
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    return run_guarded(args.func, args)
 
 
 if __name__ == "__main__":

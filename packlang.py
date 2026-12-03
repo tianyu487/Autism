@@ -20,6 +20,8 @@ except Exception:
     pass
 
 from autismcare import multilang
+from autismcare.cli import run_guarded
+from autismcare.errors import ConfigError
 
 
 def main() -> int:
@@ -30,9 +32,17 @@ def main() -> int:
     ap.add_argument("--out", default="output", help="输出根目录(默认 output)")
     a = ap.parse_args()
 
+    return run_guarded(_run, a)
+
+
+def _run(a) -> int:
     langs = [x.strip() for x in a.langs.split(",") if x.strip()]
     print(f"· 逐语言出片:{a.slug}  langs={langs}")
-    res = multilang.build_all(a.script, a.slug, langs, Path(a.out))
+    try:
+        res = multilang.build_all(a.script, a.slug, langs, Path(a.out))
+    except FileNotFoundError as e:
+        # 两种情况:v2 内容文件不存在;或该课的无字底帧(_illus/)还没补齐。
+        raise ConfigError(str(e), hint="确认 --script 路径,以及 output/<slug>/_illus/ 已补齐底帧。") from e
     print("\n=== 完成 ===")
     for L, p in res.items():
         print(f"  {L}: {p}")

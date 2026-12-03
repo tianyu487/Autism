@@ -10,8 +10,11 @@ from __future__ import annotations
 import json
 import os
 
+from pydantic import ValidationError
+
+from .errors import ConfigError, GenerationError, env_float, env_int
 from .knowledge import (
-    citation_text, find_skill_area, get_skill_area, list_skill_domains,
+    citation_text, domains_with_skill_area, find_skill_area, get_skill_area, list_skill_domains,
     load_method, load_safety_rules, load_skill_domain, pick_method_for_area,
 )
 from .models import (
@@ -134,28 +137,139 @@ def build_user_prompt(spec: StorySpec) -> str:
 请严格遵守系统提示中的所有循证规则(尤其是句型基本比与正向、字面表达)。"""
 
 
-def generate_script(spec: StorySpec, model: str | None = None) -> StoryScript:
-    """调用 Claude 生成结构化社交故事脚本。"""
-    import anthropic  # 延迟导入,--no-ai 模式无需安装/联网
+# ---------------------------------------------------------------------------
+# Claude 调用:集中在一个函数里做异常处理(鉴权 / 限流 / 网络 / 输出不合规)
+# ---------------------------------------------------------------------------
+_NO_API_HINT = "也可以不走 API:--no-ai 用内置样例,或 --script <已生成的 json> 直接合成。"
 
-    client = anthropic.Anthropic()  # 从环境读取 ANTHROPIC_API_KEY
+
+def _describe_api_error(exc: Exception, anthropic, model: str) -> tuple[str, str]:
+    """把 anthropic SDK 的异常翻译成 (发生了什么, 怎么办)。
+
+    只依赖 SDK 自 0.40 起就有的异常类;更细的类型(如 529 过载)按状态码判断,
+    因此对新旧 SDK 都成立。
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(exc, anthropic.APITimeoutError):
+        return ("请求 Claude 超时。",
+                "稍后重试;或用 AUTISMCARE_API_TIMEOUT(秒)调大超时。")
+    if isinstance(exc, anthropic.APIConnectionError):
+        return ("无法连接 Claude API(网络 / 代理问题)。",
+                "检查网络与代理(HTTPS_PROXY)后重试。")
+    if isinstance(exc, anthropic.AuthenticationError):
+        return ("Claude API 鉴权失败(401):密钥无效或已失效。",
+                "检查 .env 里的 ANTHROPIC_API_KEY(见 .env.example)。")
+    if isinstance(exc, anthropic.PermissionDeniedError):
+        return ("Claude API 拒绝访问(403):该密钥无权使用此模型或功能。",
+                f"确认账号有权使用模型 {model},或用 --model 换一个。")
+    if isinstance(exc, anthropic.NotFoundError):
+        return (f"找不到模型 {model}(404)。",
+                "用 --model 或环境变量 AUTISMCARE_MODEL 指定一个可用模型。")
+    if isinstance(exc, anthropic.RateLimitError):
+        return ("触发 Claude API 限流(429),SDK 自动重试后仍失败。",
+                "稍等片刻再试;批量生成时请降低并发。")
+    if isinstance(exc, anthropic.BadRequestError):
+        return (f"Claude API 拒绝了请求(400):{exc}",
+                "多为模型不支持结构化输出 / 自适应思考,或账户余额不足;换 --model 或检查账户。")
+    if status == 529 or (status is not None and status >= 500):
+        return (f"Claude API 暂时不可用({status},服务端过载或故障),SDK 自动重试后仍失败。",
+                "这通常是暂时的,稍后重试即可。")
+    if "authentication" in str(exc).lower() or "api_key" in str(exc).lower():
+        return ("未找到 Anthropic API 密钥。",
+                "复制 .env.example 为 .env 并填入 ANTHROPIC_API_KEY。")
+    return (f"调用 Claude 失败:{type(exc).__name__}: {exc}", "")
+
+
+def _call_claude_json(*, system: str, user: str, schema: dict, model: str | None) -> dict:
+    """调用 Claude 并取回结构化 JSON(dict)。所有可预期失败都转成 GenerationError。"""
+    try:
+        import anthropic  # 延迟导入,--no-ai 模式无需安装/联网
+    except ImportError as e:
+        raise GenerationError(
+            "未安装 anthropic SDK。",
+            hint="运行 pip install -r requirements.txt。" + _NO_API_HINT,
+        ) from e
+
     model = model or DEFAULT_MODEL
+    client_kwargs: dict = {"max_retries": env_int("AUTISMCARE_API_RETRIES", 3, minimum=0)}
+    timeout = env_float("AUTISMCARE_API_TIMEOUT")
+    if timeout:
+        client_kwargs["timeout"] = timeout
 
-    response = client.messages.create(
-        model=model,
-        max_tokens=16000,
-        thinking={"type": "adaptive"},   # 让模型自行决定思考深度,提升对约束的遵守
-        system=build_system_prompt(spec_method(spec)),
-        messages=[{"role": "user", "content": build_user_prompt(spec)}],
-        output_config={"format": {"type": "json_schema", "schema": STORY_SCHEMA}},
-    )
+    try:
+        client = anthropic.Anthropic(**client_kwargs)  # 从环境读取 ANTHROPIC_API_KEY
+        response = client.messages.create(
+            model=model,
+            max_tokens=16000,
+            thinking={"type": "adaptive"},   # 让模型自行决定思考深度,提升对约束的遵守
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            output_config={"format": {"type": "json_schema", "schema": schema}},
+        )
+    except anthropic.AnthropicError as e:
+        what, how = _describe_api_error(e, anthropic, model)
+        raise GenerationError(what, hint=(how + " " + _NO_API_HINT).strip()) from e
+    except TypeError as e:
+        # SDK 在两种情况下抛 TypeError:没有任何鉴权方式;或 SDK 太旧、不认识某个参数。
+        if "authentication" in str(e).lower() or "api_key" in str(e).lower():
+            raise GenerationError(
+                "未找到 Anthropic API 密钥。",
+                hint="复制 .env.example 为 .env 并填入 ANTHROPIC_API_KEY。" + _NO_API_HINT,
+            ) from e
+        raise GenerationError(
+            f"anthropic SDK 不接受当前请求参数:{e}",
+            hint="SDK 版本可能过旧:pip install -U anthropic。",
+        ) from e
+
+    stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "refusal":
+        raise GenerationError(
+            "模型拒绝了这次生成请求(stop_reason=refusal)。",
+            hint="检查情境 / 目标的措辞是否触及安全策略,调整后重试。",
+        )
+    if stop_reason == "max_tokens":
+        raise GenerationError(
+            "模型输出在达到长度上限时被截断,JSON 不完整(stop_reason=max_tokens)。",
+            hint="把情境收窄一些(更少的场景 / 步骤)后重试。",
+        )
 
     # output_config.format 保证首个 text 块是合法 JSON(可能前面有 thinking 块)
-    text = next((b.text for b in response.content if b.type == "text"), None)
+    text = next((b.text for b in response.content if getattr(b, "type", "") == "text"), None)
     if not text:
-        raise RuntimeError("模型未返回结构化文本内容。")
-    data = json.loads(text)
-    return StoryScript(**data)
+        raise GenerationError("模型未返回结构化文本内容。", hint="直接重试一次通常即可。")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise GenerationError(
+            f"模型返回的内容不是合法 JSON(第 {e.lineno} 行第 {e.colno} 列:{e.msg})。",
+            hint="直接重试一次通常即可。",
+        ) from e
+    if not isinstance(data, dict):
+        raise GenerationError("模型返回的 JSON 不是对象。", hint="直接重试一次通常即可。")
+    return data
+
+
+def _build_model(cls, data: dict, what: str):
+    """用 pydantic 校验模型输出;字段不合规时给出"哪个字段、什么问题"。"""
+    try:
+        return cls(**data)
+    except ValidationError as e:
+        lines = [f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors()[:8]]
+        raise GenerationError(
+            f"模型返回的{what}不符合数据结构({e.error_count()} 处):\n  " + "\n  ".join(lines),
+            hint="直接重试一次通常即可;反复出现请换 --model。",
+        ) from e
+
+
+def generate_script(spec: StorySpec, model: str | None = None) -> StoryScript:
+    """调用 Claude 生成结构化社交故事脚本。失败时抛 GenerationError。"""
+    data = _call_claude_json(
+        system=build_system_prompt(spec_method(spec)),
+        user=build_user_prompt(spec),
+        schema=STORY_SCHEMA,
+        model=model,
+    )
+    return _build_model(StoryScript, data, "社交故事脚本")
 
 
 def spec_method(spec: StorySpec) -> str:
@@ -414,14 +528,22 @@ def resolve_skill_context(spec: TrainingSpec) -> dict | None:
     if spec.skill_domain:
         domain_id, area = spec.skill_domain, get_skill_area(spec.skill_domain, spec.skill_area)
     else:
+        candidates = domains_with_skill_area(spec.skill_area)
+        if len(candidates) > 1:
+            # 同名技能区存在于多个领域:不替用户猜,否则会悄悄取到另一个领域的目标与方法。
+            raise ConfigError(
+                f"技能区 {spec.skill_area} 同时存在于多个领域:{'、'.join(candidates)}。",
+                hint=f"请用 --domain 指明其一,例如 --domain {candidates[0]} --skill-area {spec.skill_area}。",
+            )
         domain_id, area = find_skill_area(spec.skill_area)
     if not area:
         avail = []
         for d in list_skill_domains():
             for a in load_skill_domain(d).get("skill_areas", []) or []:
                 avail.append(f"{d}/{a.get('id')}")
-        raise SystemExit(
-            f"技能区未找到:{spec.skill_area}。可用技能区:\n  " + "\n  ".join(avail)
+        raise ConfigError(
+            f"技能区未找到:{spec.skill_area}。可用技能区:\n  " + "\n  ".join(avail),
+            hint="用 python -m autismcare train --list-skills 查看全部技能区。",
         )
     dom = load_skill_domain(domain_id)
     return {
@@ -435,27 +557,21 @@ def resolve_skill_context(spec: TrainingSpec) -> dict | None:
 
 
 def generate_training(spec: TrainingSpec, model: str | None = None) -> TrainingModule:
-    """调用 Claude 生成结构化训练模块;可据 skill_area 从技能库取目标并自动选方法。"""
-    import anthropic  # 延迟导入,--no-ai 模式无需安装/联网
+    """调用 Claude 生成结构化训练模块;可据 skill_area 从技能库取目标并自动选方法。
 
+    失败时抛 GenerationError。
+    """
     skill_ctx = resolve_skill_context(spec)
     method_id = spec.method_id or (skill_ctx["method_id"] if skill_ctx else "") or "video_modeling"
     extra_cites = skill_ctx["citations"] if skill_ctx else None
 
-    client = anthropic.Anthropic()
-    model = model or DEFAULT_MODEL
-    response = client.messages.create(
-        model=model,
-        max_tokens=16000,
-        thinking={"type": "adaptive"},
+    data = _call_claude_json(
         system=build_training_system_prompt(method_id, extra_citations=extra_cites),
-        messages=[{"role": "user", "content": build_training_user_prompt(spec, skill_ctx)}],
-        output_config={"format": {"type": "json_schema", "schema": TRAINING_SCHEMA}},
+        user=build_training_user_prompt(spec, skill_ctx),
+        schema=TRAINING_SCHEMA,
+        model=model,
     )
-    text = next((b.text for b in response.content if b.type == "text"), None)
-    if not text:
-        raise RuntimeError("模型未返回结构化文本内容。")
-    module = TrainingModule(**json.loads(text))
+    module = _build_model(TrainingModule, data, "训练模块")
     module.method_id = method_id     # 记录实际所用方法,供校验/打包/引用使用
     return module
 

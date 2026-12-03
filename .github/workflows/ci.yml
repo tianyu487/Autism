@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# 同一分支有新提交时,取消还在跑的旧任务
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install "ruff>=0.6"
+      - run: ruff check .
+
+  test:
+    name: Test (Python ${{ matrix.python-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          # 主要开发 / 使用环境是 Windows(字体、路径、控制台编码都不同),单独跑一份
+          - os: windows-latest
+            python-version: "3.12"
+    env:
+      PYTHONUTF8: "1"          # Windows 控制台默认不是 UTF-8;测试会打印中文
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+      # 全部测试都不联网、不需要任何密钥:Claude / TTS / 图像服务均为打桩,
+      # 只有 integration 测试会真实调用 ffmpeg(imageio-ffmpeg 自带二进制)。
+      - name: Run tests with coverage
+        run: pytest --cov --cov-report=term-missing --cov-fail-under=85
+
+  smoke:
+    name: Offline end-to-end (CLI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      # 用真实命令行把一节自带课程渲染成 HTML5 小游戏 + 产物包(不需要网络与密钥)
+      - name: Build a game bundle from a bundled course
+        run: |
+          python -m autismcare game --script config/calm_breathing_module.json --out output --slug calm_breathing
+          test -s output/calm_breathing/game.html
+          test -s output/calm_breathing/guide.md
+          test -s output/calm_breathing/DISCLAIMER.txt
+      - name: Bad input exits with code 2 and a readable message
+        run: |
+          set +e
+          python -m autismcare generate --config does-not-exist.yaml
+          test $? -eq 2

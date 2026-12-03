@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from .knowledge import citation_text, load_method, load_safety_rules
